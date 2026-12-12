@@ -104,6 +104,10 @@ def resolve_authority(ctx: Ctx) -> list[Finding]:
                    mandate_id=m.body.mandate_id, key_id=m.key_id)]
 
     b = m.body
+    if (b.principal, b.mandate_id) in {tuple(p) for p in req.policy.revoked_mandates}:
+        f.append(_f("MANDATE_REVOKED", Severity.BLOCK,
+                    f"Mandate {b.mandate_id} was revoked by {b.principal}.",
+                    mandate_id=b.mandate_id, principal=b.principal))
     if ctx.now < _aware(b.valid_from):
         f.append(_f("MANDATE_NOT_YET_VALID", Severity.BLOCK, f"Mandate is valid from {b.valid_from}.",
                     valid_from=b.valid_from.isoformat(), now=ctx.now.isoformat()))

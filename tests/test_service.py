@@ -175,3 +175,61 @@ def test_signer_failure_is_reported_and_reconciled_as_missing(svc, monkeypatch):
     svc.clock["t"] = NOW + timedelta(hours=2)
     items = {(i["request_id"], i["status"]) for i in svc.client.get("/v2/reconcile").json()}
     assert ("FAIL-1", "MISSING") in items
+
+
+# ------------------------------------------------------------------ revocation
+
+ORG_KEY, ORG_KEY_ID, ORG = fixture_key("principal:org-finance"), "org-finance-2026", "org-finance"
+
+
+def revoke(s, mandate_id="MND-101", key=None, key_id=ORG_KEY_ID, principal=ORG, tamper=None):
+    from agentguard.mandate import RevocationBody, sign_revocation
+    body = RevocationBody(mandate_id=mandate_id, principal=principal, revoked_at=s.clock["t"],
+                          reason="agent compromised")
+    signed = sign_revocation(body, key or ORG_KEY, key_id).model_dump(mode="json")
+    if tamper:
+        signed["body"].update(tamper)
+    return s.client.post("/v2/revocations", json=signed)
+
+
+def test_revoked_mandate_blocks_later_payments_but_not_past_ones(svc):
+    """Revocation stops the next payment immediately, well before the mandate's expiry."""
+    first = pay(svc, svc.billing_key, request_id="R-1").json()
+    assert first["decision"] == "APPROVE"
+    r = revoke(svc)
+    assert r.status_code == 201 and r.json()["already_revoked"] is False
+    second = pay(svc, svc.billing_key, request_id="R-2").json()
+    assert second["decision"] == "BLOCK" and "MANDATE_REVOKED" in second["reason_codes"]
+    assert second["tx_hash"] is None
+    assert len(svc.chain.observed()) == 1                # only the pre-revocation payment was sent
+
+
+def test_revocation_signed_by_unregistered_key_is_rejected(svc):
+    """An agent (or anyone) without the principal's key cannot revoke: no denial of service."""
+    assert revoke(svc, key=fixture_key("attacker:excel")).status_code == 403
+    assert revoke(svc, key_id="no-such-key").status_code == 403
+    assert pay(svc, svc.billing_key, request_id="R-3").json()["decision"] == "APPROVE"
+
+
+def test_tampered_revocation_is_rejected(svc):
+    """A valid revocation for one mandate cannot be edited into a revocation of another."""
+    assert revoke(svc, mandate_id="MND-999", tamper={"mandate_id": "MND-101"}).status_code == 403
+    assert pay(svc, svc.billing_key, request_id="R-4").json()["decision"] == "APPROVE"
+
+
+def test_revocation_for_another_principal_is_rejected(svc):
+    assert revoke(svc, principal="org-other").status_code == 403
+
+
+def test_repeated_revocation_is_idempotent(svc):
+    assert revoke(svc).json()["already_revoked"] is False
+    assert revoke(svc).json()["already_revoked"] is True
+    assert svc.store.revoked_mandates() == [(ORG, "MND-101")]
+
+
+def test_mandate_signature_cannot_be_replayed_as_a_revocation(svc):
+    """The mandate's own valid signature is over different bytes, so it does not verify as a revocation."""
+    m = svc.mandates["MND-101"]
+    body = {"body": {"mandate_id": "MND-101", "principal": ORG, "revoked_at": NOW.isoformat()},
+            "key_id": m["key_id"], "signature": m["signature"]}
+    assert svc.client.post("/v2/revocations", json=body).status_code == 403

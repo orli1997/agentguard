@@ -41,7 +41,7 @@ class SignedMandate(BaseModel):
     signature: str                 # hex Ed25519 signature over canonical(body)
 
 
-def canonical(body: MandateBody) -> bytes:
+def canonical(body: BaseModel) -> bytes:
     return json.dumps(body.model_dump(mode="json"), sort_keys=True, separators=(",", ":")).encode()
 
 
@@ -53,6 +53,37 @@ def verify(m: SignedMandate, public_key_hex: str) -> bool:
     try:
         Ed25519PublicKey.from_public_bytes(bytes.fromhex(public_key_hex)).verify(
             bytes.fromhex(m.signature), canonical(m.body))
+        return True
+    except (InvalidSignature, ValueError):
+        return False
+
+
+class RevocationBody(BaseModel):
+    """The principal withdraws a mandate before it expires (e.g. the agent is compromised).
+
+    `kind` keeps the signed bytes distinct from any MandateBody, so a signature over one
+    can never be replayed as the other."""
+    kind: str = Field(default="mandate_revocation", pattern="^mandate_revocation$")
+    mandate_id: str
+    principal: str
+    revoked_at: datetime
+    reason: str = ""
+
+
+class SignedRevocation(BaseModel):
+    body: RevocationBody
+    key_id: str
+    signature: str                 # hex Ed25519 signature over canonical(body)
+
+
+def sign_revocation(body: RevocationBody, key: Ed25519PrivateKey, key_id: str) -> SignedRevocation:
+    return SignedRevocation(body=body, key_id=key_id, signature=key.sign(canonical(body)).hex())
+
+
+def verify_revocation(r: SignedRevocation, public_key_hex: str) -> bool:
+    try:
+        Ed25519PublicKey.from_public_bytes(bytes.fromhex(public_key_hex)).verify(
+            bytes.fromhex(r.signature), canonical(r.body))
         return True
     except (InvalidSignature, ValueError):
         return False

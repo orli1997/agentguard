@@ -75,6 +75,9 @@ class AuthorizationPolicy(BaseModel):
     # When true, authority comes ONLY from a valid signed mandate; request.intent is ignored.
     require_signed_mandate: bool = False
     principal_keys: list["PrincipalKey"] = Field(default_factory=list)
+    # (principal, mandate_id) pairs the principal has revoked with a signed revocation.
+    # Filled server-side per request from the Store; a revoked mandate is BLOCKed.
+    revoked_mandates: list[tuple[str, str]] = Field(default_factory=list)
 
     # --- Phase 2: behavioral thresholds
     split_window_hours: float = 24

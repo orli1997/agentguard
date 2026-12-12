@@ -72,6 +72,7 @@ python -m venv .venv
 |---|---|---|
 | `MANDATE_REQUIRED` / `_UNKNOWN_SIGNER` / `_INVALID_SIGNATURE` | block | No mandate, key not registered for that principal, or content altered/forged |
 | `MANDATE_EXPIRED` / `_NOT_YET_VALID` / `_AGENT_MISMATCH` | block | Outside the validity window, or granted to another agent |
+| `MANDATE_REVOKED` | block | The principal withdrew this mandate with a signed revocation (`POST /v2/revocations`) |
 | `AMOUNT_ABOVE_MANDATE` | block | Above the mandate's per-payment cap |
 | `CUMULATIVE_BUDGET_EXCEEDED` / `TX_COUNT_EXCEEDED` | block | Would exceed the mandate's total or its number of payments |
 | `SPLIT_PAYMENT_SUSPECTED` | review | Near-limit payments to one destination add up past the single-payment limit |
@@ -117,7 +118,9 @@ The service also records the tx hash it sent, so Reconcile always links by hash.
 .venv/Scripts/uvicorn agentguard.service:default_app --factory      # the HTTP service
 ```
 
-`tests/test_service.py` has 12 tests. A mutation check, where each protection was deliberately broken (idempotency, signing only on APPROVE, server-side keys), confirmed the tests fail when the protection is gone.
+**Revocation.** A principal can withdraw a mandate before it expires, e.g. when the agent is compromised: `POST /v2/revocations` with a `SignedRevocation` (mandate id, principal, time, reason) signed by a registered principal key. No agent key is needed, because the signature is the authentication: an agent can neither forge a revocation nor undo one. The service keeps the signature as evidence and applies revocations to every payment evaluated after they are recorded (`MANDATE_REVOKED`, block). The signed body carries `kind: mandate_revocation`, so a mandate's signature cannot be replayed as a revocation. Limit: a payment already past the policy read when the revocation lands can still be approved; there is no revocation of principal keys yet.
+
+`tests/test_service.py` has 18 tests. A mutation check, where each protection was deliberately broken (idempotency, signing only on APPROVE, server-side keys), confirmed the tests fail when the protection is gone.
 
 **On a real testnet (Phase B, Base Sepolia, no real funds).** `EvmSigner` signs and broadcasts real USDC transfers; `TestnetObserver` reads them back from the chain for Reconcile. Run `scripts/testnet_setup.py` (creates git-ignored wallets in `secrets/`), fund the service wallet with test ETH and test USDC, then `scripts/demo_testnet.py`. Run on 2026-11-15:
 
@@ -203,7 +206,7 @@ Behaviour that held: `0X`-prefixed and whitespace-padded addresses are blocked, 
 
 ## Results on the labeled cases (44 cases: 24 Phase 1 + 20 Phase 2)
 
-`scripts/evaluate.py` reports 44/44 correct decisions and a 0% false-positive rate on these synthetic cases. The suite now has 138 tests, including the concurrency test and independent reconciliation regressions. Latency depends on the environment.
+`scripts/evaluate.py` reports 44/44 correct decisions and a 0% false-positive rate on these synthetic cases. The suite now has 144 tests, including the concurrency test and independent reconciliation regressions. Latency depends on the environment.
 
 **These numbers are not evidence of real-world performance.** I wrote the cases at the same time as the rules, so the dev/test split isn't an independent holdout. The cases measure rule coverage and guard against regressions. They do not measure detection.
 

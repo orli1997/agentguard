@@ -25,7 +25,7 @@ from .delegation import CodeReader, delegation_findings
 from .engine import ENGINE_VERSION
 from .guard import Guard
 from .ledger import Ledger
-from .mandate import SignedMandate
+from .mandate import SignedMandate, SignedRevocation, verify_revocation
 from .poisoning_intel import PoisoningIntel, poisoning_findings
 from .models import AgentAction, ContextItem, Decision, EvaluationRequest, TransactionRequest
 from .reconcile import PaymentApproved, PaymentSubmitted, ReconConfig, reconcile
@@ -82,7 +82,7 @@ def build_app(store: Store, guard: Guard, signer: Signer,
             raise HTTPException(status_code=409, detail="this request_id is already being processed")
 
         req = EvaluationRequest(
-            request_id=body.request_id, mandate=body.mandate, policy=store.policies[agent],
+            request_id=body.request_id, mandate=body.mandate, policy=store.policy_for(agent),
             action=AgentAction(agent_id=agent, stated_purpose=body.purpose, payee_name=body.payee_name,
                                destination_source_id=body.destination_source_id),
             transaction=body.transaction, context=body.context)
@@ -103,6 +103,20 @@ def build_app(store: Store, guard: Guard, signer: Signer,
                 out.error = f"signer failed: {type(e).__name__}: {e}"
         store.finish_request(agent, body.request_id, out.model_dump())
         return out
+
+    @app.post("/v2/revocations", status_code=201)
+    def revoke(body: SignedRevocation) -> dict:
+        """The principal withdraws a mandate. No agent key: the principal's signature is the
+        authentication, so an agent can neither forge nor undo a revocation. Takes effect for
+        every payment evaluated after it is recorded."""
+        r = body.body
+        key = next((k for k in store.principal_keys() if k.key_id == body.key_id), None)
+        if key is None or key.principal != r.principal:
+            raise HTTPException(status_code=403, detail="key is not registered for this principal")
+        if not verify_revocation(body, key.public_key_hex):
+            raise HTTPException(status_code=403, detail="revocation signature does not match its content")
+        new = store.add_revocation(body, clock())
+        return {"principal": r.principal, "mandate_id": r.mandate_id, "revoked": True, "already_revoked": not new}
 
     @app.get("/v2/reconcile")
     def recon() -> list[dict]:

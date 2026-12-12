@@ -23,7 +23,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Iterator, Optional
 
-from .mandate import MandateBody, SignedMandate
+from .mandate import MandateBody, SignedMandate, SignedRevocation
 from .models import AuthorizationPolicy, PrincipalKey, VendorRecord
 
 _STATE_SCHEMA = """
@@ -39,6 +39,16 @@ CREATE TABLE IF NOT EXISTS idempotency (
     response    TEXT,                     -- JSON returned to the agent
     created_at  TEXT NOT NULL,
     PRIMARY KEY (agent_id, request_id)
+);
+CREATE TABLE IF NOT EXISTS revocations (
+    principal   TEXT NOT NULL,
+    mandate_id  TEXT NOT NULL,
+    key_id      TEXT NOT NULL,
+    revoked_at  TEXT NOT NULL,            -- as signed by the principal
+    reason      TEXT NOT NULL,
+    signature   TEXT NOT NULL,            -- kept as evidence: anyone can re-verify it
+    recorded_at TEXT NOT NULL,            -- when the service accepted it
+    PRIMARY KEY (principal, mandate_id)
 );
 CREATE TABLE IF NOT EXISTS submissions (
     request_id   TEXT NOT NULL,
@@ -155,6 +165,35 @@ class Store:
         with self._tx() as c:
             c.execute("UPDATE idempotency SET state = 'done', response = ? WHERE agent_id = ? AND request_id = ?",
                       (json.dumps(response, default=str), agent_id, request_id))
+
+    # ---------------------------------------------------------- revocations
+
+    def principal_keys(self) -> list[PrincipalKey]:
+        """Registered principal keys (the same trust root every policy uses)."""
+        seen: dict[str, PrincipalKey] = {}
+        for p in self.policies.values():
+            for k in p.principal_keys:
+                seen.setdefault(k.key_id, k)
+        return list(seen.values())
+
+    def add_revocation(self, r: SignedRevocation, now: datetime) -> bool:
+        """Store a revocation whose signature the caller has already verified.
+        Returns False if this mandate was already revoked (the first record is kept)."""
+        b = r.body
+        with self._tx() as c:
+            cur = c.execute("INSERT OR IGNORE INTO revocations VALUES (?, ?, ?, ?, ?, ?, ?)",
+                            (b.principal, b.mandate_id, r.key_id, b.revoked_at.isoformat(), b.reason,
+                             r.signature, now.isoformat()))
+            return cur.rowcount == 1
+
+    def revoked_mandates(self) -> list[tuple[str, str]]:
+        with self._lock:
+            return [(r["principal"], r["mandate_id"])
+                    for r in self._state.execute("SELECT principal, mandate_id FROM revocations")]
+
+    def policy_for(self, agent_id: str) -> AuthorizationPolicy:
+        """The agent's policy with the current revocations applied (read at request time)."""
+        return self.policies[agent_id].model_copy(update={"revoked_mandates": self.revoked_mandates()})
 
     # ---------------------------------------------------------- submissions
 
