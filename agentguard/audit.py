@@ -1,9 +1,13 @@
 """Append-only audit log in SQLite with a hash chain.
 
 Each record stores the hash of the previous record, so editing or deleting a
-row breaks verify_chain(). This makes tampering *detectable*, not impossible:
-someone with write access can rewrite the whole chain. Production would anchor
-the head hash externally (e.g. WORM storage or periodic on-chain commitment).
+row in the middle breaks verify_chain(). The chain alone cannot see two things:
+deleting the *last* rows (what is left is still a valid chain), and rewriting
+the whole chain with recomputed hashes. Checkpoints close both: checkpoint()
+signs the current head (seq + record_hash); store it where the DB's writers
+cannot write (WORM storage, another host, a periodic on-chain commitment), and
+pass it to verify_chain(). Rows written after the last checkpoint are still
+exposed, so the checkpoint interval bounds what an attacker can erase.
 """
 from __future__ import annotations
 
@@ -13,11 +17,34 @@ import sqlite3
 from datetime import datetime, timezone
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, Optional
 
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+from pydantic import BaseModel, Field
+
+from .mandate import canonical
 from .models import EvaluationRequest, EvaluationResult
 
 GENESIS = "0" * 64
+
+
+class Checkpoint(BaseModel):
+    """The audit log's head at one moment. `kind` keeps these signed bytes distinct from mandates."""
+    kind: str = Field(default="audit_checkpoint", pattern="^audit_checkpoint$")
+    seq: int = Field(ge=0)            # 0 = empty log
+    record_hash: str
+    created_at: datetime
+
+
+class SignedCheckpoint(BaseModel):
+    body: Checkpoint
+    key_id: str
+    signature: str
+
+
+class CheckpointInvalid(ValueError):
+    """The checkpoint itself is forged or altered (a different event from a broken chain)."""
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS audit_log (
@@ -103,8 +130,29 @@ class AuditLog:
             return [dict(r) for r in c.execute(
                 "SELECT * FROM audit_log ORDER BY seq DESC LIMIT ?", (limit,))]
 
-    def verify_chain(self) -> tuple[bool, int | None]:
-        """Returns (ok, first_bad_seq)."""
+    def checkpoint(self, key: Ed25519PrivateKey, key_id: str) -> SignedCheckpoint:
+        """Sign the current head. Keep the result outside this database."""
+        with self._conn() as c:
+            row = c.execute("SELECT seq, record_hash FROM audit_log ORDER BY seq DESC LIMIT 1").fetchone()
+        body = Checkpoint(seq=row["seq"] if row else 0, record_hash=row["record_hash"] if row else GENESIS,
+                          created_at=datetime.now(timezone.utc))
+        return SignedCheckpoint(body=body, key_id=key_id, signature=key.sign(canonical(body)).hex())
+
+    def verify_chain(self, checkpoint: Optional[SignedCheckpoint] = None,
+                     public_key_hex: Optional[str] = None) -> tuple[bool, int | None]:
+        """Returns (ok, first_bad_seq).
+
+        With a checkpoint, the row at checkpoint.seq must still exist with the same hash:
+        a truncated or rebuilt chain fails at that seq. Raises CheckpointInvalid if the
+        checkpoint's signature does not verify with public_key_hex."""
+        if checkpoint is not None:
+            try:
+                Ed25519PublicKey.from_public_bytes(bytes.fromhex(public_key_hex or "")).verify(
+                    bytes.fromhex(checkpoint.signature), canonical(checkpoint.body))
+            except (InvalidSignature, ValueError) as e:
+                raise CheckpointInvalid("checkpoint signature does not verify") from e
+        anchor = checkpoint.body if checkpoint else None
+        anchored = anchor is None or anchor.seq == 0
         prev = GENESIS
         with self._conn() as c:
             for r in c.execute("SELECT * FROM audit_log ORDER BY seq ASC"):
@@ -114,5 +162,11 @@ class AuditLog:
                     "reason_codes", "request_json", "result_json", "engine_version")}
                 if r["prev_hash"] != prev or _hash(prev, payload) != r["record_hash"]:
                     return False, r["seq"]
+                if anchor is not None and r["seq"] == anchor.seq:
+                    if r["record_hash"] != anchor.record_hash:
+                        return False, r["seq"]          # history up to the checkpoint was rebuilt
+                    anchored = True
                 prev = r["record_hash"]
+        if not anchored:
+            return False, anchor.seq                    # rows up to the checkpoint were deleted
         return True, None

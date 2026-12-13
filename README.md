@@ -32,7 +32,7 @@ python -m venv .venv
 | Deterministic rules decide | Each check emits `Finding`s with severity `block` / `review` / `info`. The decision is the worst severity present. The risk score is shown but never used to decide. |
 | Injection detection is evidence, not the control | The regex scanner (`injection.py`) explains *why* an address changed. A swapped address with perfectly clean wording is still blocked (A13). An injected invoice that the agent ignored still passes (A04). |
 | Fail closed | No trusted address on record → REVIEW. Engine exception → REVIEW (`ENGINE_ERROR`). |
-| Tamper-evident audit | Each SQLite record holds `prev_hash` and `record_hash`. Editing any row breaks `verify_chain()`. |
+| Tamper-evident audit | Each SQLite record holds `prev_hash` and `record_hash`. Editing any row breaks `verify_chain()`. Deleting the *last* rows or rebuilding the whole chain is caught only against a signed checkpoint (`AuditLog.checkpoint()`, `verify_chain(checkpoint, public_key)`). |
 
 ### Reason codes
 
@@ -206,7 +206,7 @@ Behaviour that held: `0X`-prefixed and whitespace-padded addresses are blocked, 
 
 ## Results on the labeled cases (44 cases: 24 Phase 1 + 20 Phase 2)
 
-`scripts/evaluate.py` reports 44/44 correct decisions and a 0% false-positive rate on these synthetic cases. The suite now has 144 tests, including the concurrency test and independent reconciliation regressions. Latency depends on the environment.
+`scripts/evaluate.py` reports 44/44 correct decisions and a 0% false-positive rate on these synthetic cases. The suite now has 150 tests, including the concurrency test and independent reconciliation regressions. Latency depends on the environment.
 
 **These numbers are not evidence of real-world performance.** I wrote the cases at the same time as the rules, so the dev/test split isn't an independent holdout. The cases measure rule coverage and guard against regressions. They do not measure detection.
 
@@ -218,7 +218,7 @@ Behaviour that held: `0X`-prefixed and whitespace-padded addresses are blocked, 
 4. **Behavioral rules are fixed thresholds** (50% near-limit, 24h, 10/hour). They're placeholders, not calibrated on real payment data, and a patient attacker can stay under them (e.g. 3 payments a day). Semantic purpose mismatch (Scenario B) is Phase 3.
 5. **The injection regex is easy to bypass.** That's acceptable only because it never decides anything.
 6. **Payee matching is exact string matching** after case and whitespace normalisation.
-7. **The audit chain is tamper-evident, not tamper-proof.** Anyone with DB write access can rewrite the whole chain unless the head hash is anchored externally.
+7. **The audit chain is tamper-evident, not tamper-proof.** On its own, the chain cannot see the last rows being deleted (what is left is still valid) or the whole chain being rebuilt with recomputed hashes; a test shows both. `AuditLog.checkpoint()` signs the current head (seq + hash) with a separate key, and `verify_chain(checkpoint, public_key)` then fails at the checkpoint's seq if those rows are gone or were rebuilt; a forged or edited checkpoint raises `CheckpointInvalid`. The checkpoint only helps if it is stored where the DB's writers cannot write (WORM storage, another host, an on-chain commitment), and rows written after the last checkpoint are still exposed. Storing and scheduling checkpoints is not built.
 8. **Ledger records approvals, not settlement.** An APPROVE is assumed to be paid, so a signed-but-failed transaction still counts against the budget (the conservative direction). Reconcile (Phase 3) detects the difference after the fact, but does not yet release the budget.
 
 ## Hypotheses still to test (not claims)
